@@ -33,7 +33,7 @@ if pdf_caricato is not None:
     tot_pagine = len(doc_info)
     doc_info.close()
 
-    col_preview, col_form = st.columns([1.3, 1])
+    col_preview = st.container()
 
     with col_preview:
         st.subheader("2. Seleziona i punti di inserimento sul PDF")
@@ -49,11 +49,11 @@ if pdf_caricato is not None:
         img_pagina = renderizza_pagina_pdf(pdf_bytes, pagina_scelta, scala=scala_preview)
 
         st.caption(
-            "Clicca sul PDF per indicare dove iniziare a scrivere ciascun dato "
-            "(1° punto = Nominativo, 2° punto = Telefono, 3° punto = Email, 4° punto = Note)."
+            "Clicca sul PDF per aggiungere un punto di inserimento. Nella sidebar "
+            "verrà creato un campo di testo per ogni punto selezionato."
         )
 
-        chiave_punti = f"punti_salvati_pagina_{pagina_scelta}"
+        chiave_punti = f"punti_salvati_pdf_{id_pdf}_pagina_{pagina_scelta}"
         if chiave_punti not in st.session_state:
             st.session_state[chiave_punti] = []
 
@@ -85,52 +85,61 @@ if pdf_caricato is not None:
             ]
             # Aggiorna solo se ci sono oggetti oppure se l'utente ha svuotato il canvas
             if oggetti_punto or canvas_result.json_data.get("objects") == []:
-                st.session_state[chiave_punti] = oggetti_punto
+                if oggetti_punto != st.session_state[chiave_punti]:
+                    st.session_state[chiave_punti] = oggetti_punto
+                    st.session_state.pop("pdf_generato_bytes", None)
+                    st.session_state.pop("pdf_generato_nome", None)
+                    st.session_state.pop("pdf_generato_id", None)
 
         punti = st.session_state[chiave_punti]
         st.info(f"Punti selezionati su questa pagina: **{len(punti)}**")
 
-    with col_form:
+    with st.sidebar:
         st.subheader("3. Inserisci i dati e associa ai punti")
-        font_size = st.slider("Dimensione testo nel PDF", min_value=8, max_value=24, value=11)
+        if not punti:
+            st.info("Seleziona almeno un punto sul PDF per creare i campi di testo.")
 
-        with st.form("form_dati_pdf"):
-            nominativo = st.text_input("Nominativo", placeholder="Es. Mario Rossi")
-            num_tel = st.text_input("Numero di telefono", placeholder="Es. +39 333 1234567")
-            email = st.text_input("Email", placeholder="Es. mario.rossi@esempio.it")
-            note = st.text_area("Note", placeholder="Altre informazioni...")
+        with st.form(f"form_dati_pdf_{id_pdf}_{pagina_scelta}"):
+            valori = [
+                st.text_input(
+                    f"Testo per il punto {idx + 1}",
+                    key=f"campo_pdf_{id_pdf}_{pagina_scelta}_{idx}",
+                )
+                for idx in range(len(punti))
+            ]
+            font_size = st.slider(
+                "Dimensione testo nel PDF",
+                min_value=8,
+                max_value=24,
+                value=11,
+            )
             nome_file_custom = st.text_input(
                 "Nome file di salvataggio (senza .pdf)",
-                placeholder="Lascia vuoto per usare nominativo_telefono",
+                placeholder="Lascia vuoto per usare documento_compilato",
             )
-
-            salva = st.form_submit_button("Genera PDF compilato")
+            salva = st.form_submit_button(
+                "Genera anteprima PDF",
+                disabled=not punti,
+            )
 
         if salva:
             st.session_state.pop("pdf_generato_bytes", None)
             st.session_state.pop("pdf_generato_nome", None)
             st.session_state.pop("pdf_generato_id", None)
 
-            campi_da_scrivere = [
-                ("Nominativo", nominativo.strip()),
-                ("Telefono", num_tel.strip()),
-                ("Email", email.strip()),
-                ("Note", note.strip()),
+            campi_compilati = [
+                (idx, valore.strip())
+                for idx, valore in enumerate(valori)
+                if valore.strip()
             ]
-            # Filtra solo i campi effettivamente compilati
-            campi_compilati = [(nome, val) for nome, val in campi_da_scrivere if val]
 
-            if len(punti) < len(campi_compilati):
-                st.error(
-                    f"Hai compilato {len(campi_compilati)} campi, ma hai selezionato solo "
-                    f"{len(punti)} punti sul PDF. Seleziona almeno un punto per ogni campo compilato."
-                )
+            if not campi_compilati:
+                st.error("Inserisci almeno un testo prima di generare l'anteprima.")
             else:
                 doc = fitz.open(stream=pdf_bytes, filetype="pdf")
                 pagina = doc[pagina_scelta]
 
-                # Scrive ciascun campo compilato nel rispettivo punto (riconvertendo la scala)
-                for idx, (etichetta, valore) in enumerate(campi_compilati):
+                for idx, valore in campi_compilati:
                     punto = punti[idx]
                     x = (
                         punto["left"]
@@ -147,11 +156,7 @@ if pdf_caricato is not None:
                         color=(0, 0, 0),
                     )
 
-                base_nome = (
-                    nome_file_custom.strip()
-                    if nome_file_custom.strip()
-                    else f"{nominativo or 'documento'}_{num_tel or 'compilato'}"
-                )
+                base_nome = nome_file_custom.strip() or "documento_compilato"
                 nome_sicuro = sanitizza_nome_file(base_nome)
                 st.session_state["pdf_generato_bytes"] = doc.tobytes()
                 st.session_state["pdf_generato_nome"] = f"{nome_sicuro}.pdf"
@@ -159,7 +164,7 @@ if pdf_caricato is not None:
                 doc.close()
 
         if st.session_state.get("pdf_generato_id") == id_pdf:
-            st.success("PDF pronto. Puoi scaricarlo sul tuo dispositivo.")
+            st.success("Anteprima pronta. Puoi scaricare il PDF compilato.")
             st.download_button(
                 "Scarica PDF compilato",
                 data=st.session_state["pdf_generato_bytes"],
@@ -167,7 +172,10 @@ if pdf_caricato is not None:
                 mime="application/pdf",
                 key=f"download_pdf_{id_pdf}",
             )
-            img_finale = renderizza_pagina_pdf(
-                st.session_state["pdf_generato_bytes"], pagina_scelta, scala=1.2
-            )
-            st.image(img_finale, caption="Anteprima del PDF compilato", use_container_width=True)
+
+    if st.session_state.get("pdf_generato_id") == id_pdf:
+        st.subheader("Anteprima del PDF compilato")
+        img_finale = renderizza_pagina_pdf(
+            st.session_state["pdf_generato_bytes"], pagina_scelta, scala=1.2
+        )
+        st.image(img_finale, caption="PDF compilato", use_container_width=True)
