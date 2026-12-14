@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: transparent;
+      display: flex;
+      justify-content: center;
+      overflow-x: auto;
+      padding: 4px;
+    }
+    #wrapper {
+      position: relative;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.15);
+      border: 1px solid #d0d7de;
+      background: #fff;
+      user-select: none;
+    }
+    canvas {
+      display: block;
+    }
+  </style>
+</head>
+<body>
+  <div id="wrapper">
+    <canvas id="pdfCanvas"></canvas>
+  </div>
+
+  <script>
+    function sendMessageToStreamlitClient(type, data) {
+      const outData = Object.assign({ isStreamlitMessage: true, type: type }, data);
+      window.parent.postMessage(outData, "*");
+    }
+
+    const Streamlit = {
+      setComponentReady: () => sendMessageToStreamlitClient("streamlit:componentReady", { apiVersion: 1 }),
+      setFrameHeight: (height) => sendMessageToStreamlitClient("streamlit:setFrameHeight", { height: height }),
+      setComponentValue: (value) => sendMessageToStreamlitClient("streamlit:setComponentValue", { value: value }),
+    };
+
+    const canvas = document.getElementById("pdfCanvas");
+    const ctx = canvas.getContext("2d");
+
+    let bgImage = new Image();
+    let boxes = [];
+    let selectedId = null;
+    let scale = 1.0;
+
+    let isDragging = false;
+    let dragOffsetX = 0;
+    let dragOffsetY = 0;
+
+    const PAD_W = 8; // padding orizzontale in pt
+    const PAD_H = 12; // padding verticale in pt
+
+    function getCanvasFont(box) {
+      const weight = box.fontname && box.fontname.endsWith("bo") ? "bold " : "";
+      let family = "Helvetica, Arial, sans-serif";
+      if (box.fontname && box.fontname.startsWith("ti")) family = "'Times New Roman', Times, serif";
+      if (box.fontname && box.fontname.startsWith("co")) family = "'Courier New', Courier, monospace";
+      const pxSize = Math.max(6, (box.fontsize || 14) * scale);
+      return `${weight}${pxSize}px ${family}`;
+    }
+
+    function wrapLineToWidth(sourceLine, maxWidthPx) {
+      const result = [];
+      let remaining = sourceLine;
+
+      while (remaining && ctx.measureText(remaining).width > maxWidthPx) {
+        const characters = Array.from(remaining);
+        let low = 1;
+        let high = characters.length;
+        let fitCount = 0;
+
+        while (low <= high) {
+          const middle = Math.floor((low + high) / 2);
+          if (ctx.measureText(characters.slice(0, middle).join("")).width <= maxWidthPx) {
+            fitCount = middle;
+            low = middle + 1;
+          } else {
+            high = middle - 1;
+          }
+        }
+
+        fitCount = Math.max(1, fitCount);
+        let splitAt = -1;
+        for (let i = 0; i < fitCount; i++) {
+          if (/\s/.test(characters[i])) splitAt = i;
+        }
+
+        if (splitAt > 0) {
+          result.push(characters.slice(0, splitAt).join("").trimEnd());
+          remaining = characters.slice(splitAt).join("").trimStart();
+        } else {
+          result.push(characters.slice(0, fitCount).join(""));
+          remaining = characters.slice(fitCount).join("");
+        }
+      }
+
+      result.push(remaining);
+      return result;
+    }
+
+    function fitBoxToText(box) {
+      ctx.save();
+      ctx.font = getCanvasFont(box);
+
+      const displayText = (box.text && box.text.length > 0) ? box.text : "Nuovo testo";
+      const maxPageW = canvas.width > 0 ? canvas.width / scale : 595;
+      const maxPageH = canvas.height > 0 ? canvas.height / scale : 842;
+      const availableWidthPx = Math.max(1, (maxPageW - PAD_W) * scale);
+      const lines = displayText.split("\n").flatMap((line) => wrapLineToWidth(line, availableWidthPx));
+      const maxLineWidthPt = Math.max(
+        24,
+        ...lines.map((line) => ctx.measureText(line).width / scale + PAD_W)
+      );
+
+      const fontsizePt = box.fontsize || 14;
+      const lineHeightPt = fontsizePt * 1.25;
+      const totalHeightPt = Math.max(fontsizePt + PAD_H, lines.length * lineHeightPt + PAD_H);
+
+      box.width = Math.round(Math.min(maxLineWidthPt, maxPageW) * 10) / 10;
+      box.height = Math.round(Math.min(totalHeightPt, maxPageH) * 10) / 10;
+      box.x = Math.round(Math.min(Math.max(0, box.x), Math.max(0, maxPageW - box.width)) * 10) / 10;
+      box.y = Math.round(Math.min(Math.max(0, box.y), Math.max(0, maxPageH - box.height)) * 10) / 10;
+
+      ctx.restore();
+      return { lines, lineHeightPt };
+    }
+
+    function draw() {
+      if (!bgImage.complete || !bgImage.naturalWidth) return;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(bgImage, 0, 0, canvas.width, canvas.height);
+
+      for (const box of boxes) {
+        const { lines, lineHeightPt } = fitBoxToText(box);
+
+        const x = box.x * scale;
+        const y = box.y * scale;
+        const w = box.width * scale;
+        const h = box.height * scale;
+        const isSelected = box.id === selectedId;
+
+        ctx.save();
+        ctx.fillStyle = isSelected ? "rgba(37, 99, 235, 0.08)" : "rgba(255, 255, 255, 0.35)";
+        ctx.fillRect(x, y, w, h);
+
+        ctx.strokeStyle = isSelected ? "#2563eb" : "#64748b";
+        ctx.lineWidth = isSelected ? 2 : 1;
+        if (!isSelected) ctx.setLineDash([4, 3]);
+        ctx.strokeRect(x, y, w, h);
+        ctx.setLineDash([]);
+
+        const isEmpty = !box.text || !box.text.trim();
+        ctx.fillStyle = isEmpty ? "rgba(100, 116, 139, 0.8)" : (box.color || "#000000");
+        ctx.font = getCanvasFont(box);
+        ctx.textBaseline = "top";
+
+        const padX = (PAD_W / 2) * scale;
+        const padY = (PAD_H / 2) * scale;
+        const lhPx = lineHeightPt * scale;
+
+        lines.forEach((line, i) => {
+          ctx.fillText(line, x + padX, y + padY + i * lhPx);
+        });
+        ctx.restore();
+      }
+    }
+
+    function getMousePos(evt) {
+      const rect = canvas.getBoundingClientRect();
+      return {
+        x: evt.clientX - rect.left,
+        y: evt.clientY - rect.top
+      };
+    }
+
+    function hitTestBox(box, mx, my) {
+      const x = box.x * scale;
+      const y = box.y * scale;
+      const w = box.width * scale;
+      const h = box.height * scale;
+      return mx >= x && mx <= x + w && my >= y && my <= y + h;
+    }
+
+    canvas.addEventListener("mousedown", (evt) => {
+      const { x: mx, y: my } = getMousePos(evt);
+
+      for (let i = boxes.length - 1; i >= 0; i--) {
+        const b = boxes[i];
+        if (hitTestBox(b, mx, my)) {
+          selectedId = b.id;
+          isDragging = true;
+          dragOffsetX = mx - b.x * scale;
+          dragOffsetY = my - b.y * scale;
+          draw();
+          return;
+        }
+      }
+
+      selectedId = null;
+      draw();
+    });
+
+    canvas.addEventListener("mousemove", (evt) => {
+      const { x: mx, y: my } = getMousePos(evt);
+
+      if (!isDragging) {
+        let cursor = "default";
+        for (let i = boxes.length - 1; i >= 0; i--) {
+          if (hitTestBox(boxes[i], mx, my)) {
+            cursor = "move";
+            break;
+          }
+        }
+        canvas.style.cursor = cursor;
+        return;
+      }
+
+      const activeBox = boxes.find((b) => b.id === selectedId);
+      if (!activeBox) return;
+
+      const maxW = canvas.width / scale;
+      const maxH = canvas.height / scale;
+
+      let newX = (mx - dragOffsetX) / scale;
+      let newY = (my - dragOffsetY) / scale;
+      newX = Math.max(0, Math.min(maxW - activeBox.width, newX));
+      newY = Math.max(0, Math.min(maxH - activeBox.height, newY));
+
+      activeBox.x = Math.round(newX * 10) / 10;
+      activeBox.y = Math.round(newY * 10) / 10;
+
+      draw();
+    });
+
+    function commitState() {
+      if (isDragging) {
+        isDragging = false;
+        Streamlit.setComponentValue({
+          boxes: boxes,
+          selected_id: selectedId
+        });
+      }
+    }
+
+    canvas.addEventListener("mouseup", commitState);
+    canvas.addEventListener("mouseleave", commitState);
+
+    window.addEventListener("message", (event) => {
+      if (event.data.type !== "streamlit:render") return;
+      const args = event.data.args;
+
+      boxes = JSON.parse(JSON.stringify(args.boxes || []));
+      selectedId = args.selected_id || null;
+      scale = args.scale || 1.0;
+
+      const imgSrc = "data:image/png;base64," + args.bg_base64;
+      const applySizesAndDraw = () => {
+        // Calcola subito width/height adattati al testo e invia a Streamlit se cambiati
+        let sizeChanged = false;
+        for (const b of boxes) {
+          const oldW = b.width;
+          const oldH = b.height;
+          fitBoxToText(b);
+          if (b.width !== oldW || b.height !== oldH) {
+            sizeChanged = true;
+          }
+        }
+        draw();
+        if (sizeChanged && args.sync_auto_size) {
+          Streamlit.setComponentValue({
+            boxes: boxes,
+            selected_id: selectedId
+          });
+        }
+      };
+
+      if (bgImage.src !== imgSrc) {
+        bgImage.onload = () => {
+          canvas.width = bgImage.naturalWidth;
+          canvas.height = bgImage.naturalHeight;
+          Streamlit.setFrameHeight(canvas.height + 12);
+          applySizesAndDraw();
+        };
+        bgImage.src = imgSrc;
+      } else {
+        applySizesAndDraw();
+      }
+    });
+
+    Streamlit.setComponentReady();
+  </script>
+</body>
+</html>
